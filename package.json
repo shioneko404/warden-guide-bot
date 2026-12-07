@@ -1,0 +1,14 @@
+{
+  "name": "warden-bot",
+  "version": "1.0.0",
+  "description": "典獄長 — 所有魔女（機器人）的使用說明",
+  "main": "index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.15.3",
+    "dotenv": "^16.4.5"
+  }
+}
