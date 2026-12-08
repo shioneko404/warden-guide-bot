@@ -6,7 +6,7 @@
 // /chat-toggle（聊天開關）：機器人擁有者專用，決定哪些伺服器開放魔女聊天
 
 require('dotenv').config();
-// 魔女聊天的共用設定（擁有者 ID、Redis 位址等）放在另一個檔案，.env 的 WITCH_CHAT_ENV 指向它
+// 魔女聊天的共用設定（Gemini 金鑰、擁有者 ID、Redis 位址等）放在另一個檔案，.env 的 WITCH_CHAT_ENV 指向它
 if (process.env.WITCH_CHAT_ENV) require('dotenv').config({ path: process.env.WITCH_CHAT_ENV });
 const {
   Client,
@@ -42,7 +42,12 @@ const FOOTERS = [
 ];
 const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
 
-const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+const { createWitchChat } = require('./lib/witchChat');
+
+// 魔女聊天：有填 Gemini 金鑰才要求 GuildMessages＋MessageContent（被 @ 或回覆時讀對話）
+const chatOn = Boolean(process.env.GEMINI_CHAT_API_KEY);
+const client = new Client({ intents: [GatewayIntentBits.Guilds, ...(chatOn ? [GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent] : [])] });
+const chat = createWitchChat(client, { dir: __dirname });
 
 // --- 頭像快取（說明卡片的縮圖用該魔女自己的頭像）------------------------------
 
@@ -302,6 +307,11 @@ client.on('interactionCreate', async (interaction) => {
     if (interaction.deferred || interaction.replied) await interaction.followUp(msg).catch(() => {});
     else if (interaction.isRepliable()) await interaction.reply(msg).catch(() => {});
   }
+});
+
+// --- 魔女聊天（只在開放的伺服器、被 @ 或被回覆時）------------------------------
+client.on('messageCreate', (message) => {
+  chat.handle(message);
 });
 
 client.once('clientReady', async () => {
