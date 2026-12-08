@@ -3,8 +3,11 @@
 // 典獄長 — 提供所有魔女（機器人）的使用說明。
 // /guide [角色]：私下查看說明（可用選單切換）
 // /guide-panel：管理員在頻道放一個公開的說明面板，大家選了只有自己看得到
+// /chat-toggle（聊天開關）：機器人擁有者專用，決定哪些伺服器開放魔女聊天
 
 require('dotenv').config();
+// 魔女聊天的共用設定（擁有者 ID、Redis 位址等）放在另一個檔案，.env 的 WITCH_CHAT_ENV 指向它
+if (process.env.WITCH_CHAT_ENV) require('dotenv').config({ path: process.env.WITCH_CHAT_ENV });
 const {
   Client,
   GatewayIntentBits,
@@ -17,6 +20,7 @@ const {
   StringSelectMenuBuilder,
   MessageFlags,
   ActivityType,
+  InteractionContextType,
 } = require('discord.js');
 const { GUIDES, ORDER } = require('./guides');
 
@@ -136,6 +140,26 @@ const commands = [
     .setNameLocalizations({ 'zh-TW': '說明面板', 'zh-CN': '说明面板' })
     .setDescription('在這個頻道放一個魔女說明面板（僅限管理員）')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+  new SlashCommandBuilder()
+    .setName('chat-toggle')
+    .setNameLocalizations({ 'zh-TW': '聊天開關', 'zh-CN': '聊天开关' })
+    .setDescription('決定哪些伺服器開放魔女聊天（僅限機器人擁有者）')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .setContexts(InteractionContextType.Guild)
+    .addStringOption((o) =>
+      o
+        .setName('動作')
+        .setDescription('開啟、關閉，或查看目前開放的伺服器')
+        .setRequired(true)
+        .addChoices(
+          { name: '開啟', value: 'on' },
+          { name: '關閉', value: 'off' },
+          { name: '清單', value: 'list' }
+        )
+    )
+    .addStringOption((o) =>
+      o.setName('伺服器id').setDescription('要設定哪個伺服器（不填就是這個伺服器）')
+    ),
 ];
 
 async function registerCommands() {
@@ -144,7 +168,7 @@ async function registerCommands() {
     await rest.put(Routes.applicationCommands(process.env.CLIENT_ID), {
       body: commands.map((c) => c.toJSON()),
     });
-    console.log('已註冊斜線指令：/guide /guide-panel');
+    console.log('已註冊斜線指令：/guide /guide-panel /chat-toggle');
   } catch (err) {
     console.error('註冊指令失敗：', err.message);
   }
@@ -185,11 +209,88 @@ async function handleSelect(interaction) {
   return interaction.editReply(await browseView(key));
 }
 
+// --- 聊天開關（魔女聊天的白名單存在 Redis 的 wc:guilds）-------------------------
+
+const CHAT_GUILDS_KEY = 'wc:guilds';
+let chatRedis = null;
+async function chatStore() {
+  const url = process.env.WITCH_CHAT_REDIS_URL;
+  if (!url) return null;
+  if (!chatRedis) {
+    const { createClient } = require('redis');
+    const c = createClient({ url });
+    c.on('error', (e) => console.error('[chat] Redis 錯誤：', e.message));
+    chatRedis = c.connect().then(() => c);
+    chatRedis.catch(() => { chatRedis = null; });
+  }
+  return chatRedis;
+}
+
+function taipeiDate() {
+  return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Taipei' }).format(new Date());
+}
+
+async function handleChatToggle(interaction) {
+  const ownerId = process.env.WITCH_CHAT_OWNER_ID;
+  if (!ownerId || interaction.user.id !== ownerId) {
+    return interaction.reply({
+      content: '那個……這個開關只有管理魔女們的人能碰。請不要增加我的工作量。',
+      flags: EPHEMERAL,
+    });
+  }
+  const redis = await chatStore();
+  if (!redis) {
+    return interaction.reply({ content: '……聊天功能的設定（WITCH_CHAT_REDIS_URL）沒有填，我沒辦法記錄。', flags: EPHEMERAL });
+  }
+  const action = interaction.options.getString('動作');
+  const nameOf = (id) => client.guilds.cache.get(id)?.name || '（我不在這個伺服器，看不到名字）';
+
+  if (action === 'list') {
+    const ids = await redis.sMembers(CHAT_GUILDS_KEY);
+    if (!ids.length) {
+      return interaction.reply({ content: '目前……沒有任何伺服器開放聊天。', flags: EPHEMERAL });
+    }
+    const cap = Number(process.env.WITCH_CHAT_DAILY_CAP || 100);
+    const date = taipeiDate();
+    const lines = [];
+    for (const id of ids) {
+      const n = Number(await redis.get(`wc:n:${date}:${id}`)) || 0;
+      lines.push(`・${nameOf(id)}（${id}）今天 ${Math.min(n, cap)}／${cap} 句`);
+    }
+    return interaction.reply({
+      content: `開放聊天的伺服器，一共 ${ids.length} 個：\n${lines.join('\n')}`,
+      flags: EPHEMERAL,
+    });
+  }
+
+  const guildId = (interaction.options.getString('伺服器id') || interaction.guildId || '').trim();
+  if (!/^\d{17,20}$/.test(guildId)) {
+    return interaction.reply({ content: '那個……伺服器 ID 應該是一串 17～20 位的數字。', flags: EPHEMERAL });
+  }
+  if (action === 'on') {
+    const added = await redis.sAdd(CHAT_GUILDS_KEY, guildId);
+    return interaction.reply({
+      content: added
+        ? `……登記好了。「${nameOf(guildId)}」開放魔女聊天了（每天合計 ${process.env.WITCH_CHAT_DAILY_CAP || 100} 句）。`
+        : `「${nameOf(guildId)}」本來就已經開放了。`,
+      flags: EPHEMERAL,
+    });
+  }
+  const removed = await redis.sRem(CHAT_GUILDS_KEY, guildId);
+  return interaction.reply({
+    content: removed
+      ? `……好的，「${nameOf(guildId)}」的魔女聊天關掉了。這樣我也輕鬆一點。`
+      : `「${nameOf(guildId)}」本來就沒有開放。`,
+    flags: EPHEMERAL,
+  });
+}
+
 client.on('interactionCreate', async (interaction) => {
   try {
     if (interaction.isChatInputCommand()) {
       if (interaction.commandName === 'guide') return await handleGuide(interaction);
       if (interaction.commandName === 'guide-panel') return await handlePanel(interaction);
+      if (interaction.commandName === 'chat-toggle') return await handleChatToggle(interaction);
     } else if (interaction.isStringSelectMenu()) {
       if (interaction.customId === BROWSE_ID || interaction.customId === PANEL_ID) {
         return await handleSelect(interaction);
