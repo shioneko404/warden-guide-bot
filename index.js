@@ -4,6 +4,7 @@
 // /guide [角色]：私下查看說明（可用選單切換）
 // /guide-panel：管理員在頻道放一個公開的說明面板，大家選了只有自己看得到
 // /chat-toggle（聊天開關）：機器人擁有者專用，決定哪些伺服器開放魔女聊天
+// /spoiler-mode（劇透模式）：機器人擁有者專用，決定哪些伺服器的魔女（和雪莉）知道全部人的魔法
 
 require('dotenv').config();
 // 魔女聊天的共用設定（Gemini 金鑰、擁有者 ID、Redis 位址等）放在另一個檔案，.env 的 WITCH_CHAT_ENV 指向它
@@ -165,6 +166,26 @@ const commands = [
     .addStringOption((o) =>
       o.setName('伺服器id').setDescription('要設定哪個伺服器（不填就是這個伺服器）')
     ),
+  new SlashCommandBuilder()
+    .setName('spoiler-mode')
+    .setNameLocalizations({ 'zh-TW': '劇透模式', 'zh-CN': '剧透模式' })
+    .setDescription('開啟後，魔女們和雪莉會知道全部人的魔法（僅限機器人擁有者）')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .setContexts(InteractionContextType.Guild)
+    .addStringOption((o) =>
+      o
+        .setName('動作')
+        .setDescription('開啟、關閉，或查看目前開啟劇透模式的伺服器')
+        .setRequired(true)
+        .addChoices(
+          { name: '開啟', value: 'on' },
+          { name: '關閉', value: 'off' },
+          { name: '清單', value: 'list' }
+        )
+    )
+    .addStringOption((o) =>
+      o.setName('伺服器id').setDescription('要設定哪個伺服器（不填就是這個伺服器）')
+    ),
 ];
 
 async function registerCommands() {
@@ -173,7 +194,7 @@ async function registerCommands() {
     await rest.put(Routes.applicationCommands(process.env.CLIENT_ID), {
       body: commands.map((c) => c.toJSON()),
     });
-    console.log('已註冊斜線指令：/guide /guide-panel /chat-toggle');
+    console.log('已註冊斜線指令：/guide /guide-panel /chat-toggle /spoiler-mode');
   } catch (err) {
     console.error('註冊指令失敗：', err.message);
   }
@@ -290,12 +311,64 @@ async function handleChatToggle(interaction) {
   });
 }
 
+// --- 劇透模式（開啟的伺服器存在 Redis 的 wc:spoiler，魔女聊天和雪莉都會讀）---------
+
+const SPOILER_GUILDS_KEY = 'wc:spoiler';
+
+async function handleSpoilerMode(interaction) {
+  const ownerId = process.env.WITCH_CHAT_OWNER_ID;
+  if (!ownerId || interaction.user.id !== ownerId) {
+    return interaction.reply({
+      content: '那個……劇透模式只有管理魔女們的人能切換。我不想為這種事加班。',
+      flags: EPHEMERAL,
+    });
+  }
+  const redis = await chatStore();
+  if (!redis) {
+    return interaction.reply({ content: '……聊天功能的設定（WITCH_CHAT_REDIS_URL）沒有填，我沒辦法記錄。', flags: EPHEMERAL });
+  }
+  const action = interaction.options.getString('動作');
+  const nameOf = (id) => client.guilds.cache.get(id)?.name || '（我不在這個伺服器，看不到名字）';
+
+  if (action === 'list') {
+    const ids = await redis.sMembers(SPOILER_GUILDS_KEY);
+    return interaction.reply({
+      content: ids.length
+        ? `開啟劇透模式的伺服器，一共 ${ids.length} 個：\n${ids.map((id) => `・${nameOf(id)}（${id}）`).join('\n')}\n其他伺服器都是一般模式（只知道公開的五個魔法）。`
+        : '目前……沒有任何伺服器開啟劇透模式。大家都只知道公開的五個魔法。',
+      flags: EPHEMERAL,
+    });
+  }
+
+  const guildId = (interaction.options.getString('伺服器id') || interaction.guildId || '').trim();
+  if (!/^\d{17,20}$/.test(guildId)) {
+    return interaction.reply({ content: '那個……伺服器 ID 應該是一串 17～20 位的數字。', flags: EPHEMERAL });
+  }
+  if (action === 'on') {
+    const added = await redis.sAdd(SPOILER_GUILDS_KEY, guildId);
+    return interaction.reply({
+      content: added
+        ? `……登記好了。「${nameOf(guildId)}」開啟劇透模式，魔女們和雪莉會知道全部人的魔法（被問到才說）。大約 30 秒內生效。`
+        : `「${nameOf(guildId)}」本來就是劇透模式。`,
+      flags: EPHEMERAL,
+    });
+  }
+  const removed = await redis.sRem(SPOILER_GUILDS_KEY, guildId);
+  return interaction.reply({
+    content: removed
+      ? `……好的，「${nameOf(guildId)}」關掉劇透模式了。之後大家只知道公開的五個魔法。`
+      : `「${nameOf(guildId)}」本來就沒有開劇透模式。`,
+    flags: EPHEMERAL,
+  });
+}
+
 client.on('interactionCreate', async (interaction) => {
   try {
     if (interaction.isChatInputCommand()) {
       if (interaction.commandName === 'guide') return await handleGuide(interaction);
       if (interaction.commandName === 'guide-panel') return await handlePanel(interaction);
       if (interaction.commandName === 'chat-toggle') return await handleChatToggle(interaction);
+      if (interaction.commandName === 'spoiler-mode') return await handleSpoilerMode(interaction);
     } else if (interaction.isStringSelectMenu()) {
       if (interaction.customId === BROWSE_ID || interaction.customId === PANEL_ID) {
         return await handleSelect(interaction);
