@@ -302,7 +302,7 @@ const GUIDES = {
     emoji: '🎵',
     role: '音樂',
     color: 0x1db954,
-    summary: '在語音頻道播音樂。支援 YouTube、Spotify、SoundCloud 連結和關鍵字搜尋。',
+    summary: '在語音頻道播音樂，也能把歌下載成 MP3。支援 YouTube、Spotify、SoundCloud 連結和關鍵字搜尋。',
     sections: [
       {
         name: '👥 所有人都能用（要先進語音頻道）',
@@ -313,6 +313,13 @@ const GUIDES = {
           '`/queue`：看播放清單　`/nowplaying`：現在播什麼\n' +
           '`/shuffle`：打亂清單　`/remove 編號`：移除自己點的歌\n' +
           '`/seek 時間`：跳到指定時間　`/history`：最近播過的歌',
+      },
+      {
+        name: '⬇️ 下載音樂（不用進語音頻道）',
+        value:
+          '`/download 網址或關鍵字`（中文介面是 /下載）：把一首歌轉成 MP3 傳到頻道\n' +
+          '可以貼 YouTube、Bilibili（網址或 BV 號）、Spotify 單曲，或直接打關鍵字\n' +
+          '超過伺服器附件上限的歌不能下載（沒加成大約 7 分鐘以內）；每個人 60 秒只能下載一首',
       },
       {
         name: '💬 聊天（只在開放聊天的伺服器）',
