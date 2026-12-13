@@ -5,6 +5,7 @@
 // /guide-panel：管理員在頻道放一個公開的說明面板，大家選了只有自己看得到
 // /chat-toggle（聊天開關）：機器人擁有者專用，決定哪些伺服器開放魔女聊天
 // /spoiler-mode（劇透模式）：機器人擁有者專用，決定哪些伺服器的魔女（和雪莉）知道全部人的魔法
+// /chat-limit（聊天上限）：機器人擁有者專用，設定個別伺服器每天可以跟魔女聊幾句
 
 require('dotenv').config();
 // 魔女聊天的共用設定（Gemini 金鑰、擁有者 ID、Redis 位址等）放在另一個檔案，.env 的 WITCH_CHAT_ENV 指向它
@@ -186,6 +187,29 @@ const commands = [
     .addStringOption((o) =>
       o.setName('伺服器id').setDescription('要設定哪個伺服器（不填就是這個伺服器）')
     ),
+  new SlashCommandBuilder()
+    .setName('chat-limit')
+    .setNameLocalizations({ 'zh-TW': '聊天上限', 'zh-CN': '聊天上限' })
+    .setDescription('設定每個伺服器每天可以跟魔女聊幾句（僅限機器人擁有者）')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .setContexts(InteractionContextType.Guild)
+    .addStringOption((o) =>
+      o
+        .setName('動作')
+        .setDescription('設定句數、恢復成預設值，或查看各伺服器的上限')
+        .setRequired(true)
+        .addChoices(
+          { name: '設定', value: 'set' },
+          { name: '恢復預設', value: 'reset' },
+          { name: '清單', value: 'list' }
+        )
+    )
+    .addIntegerOption((o) =>
+      o.setName('句數').setDescription('每天最多幾句（所有魔女加起來）').setMinValue(1).setMaxValue(100000)
+    )
+    .addStringOption((o) =>
+      o.setName('伺服器id').setDescription('要設定哪個伺服器（不填就是這個伺服器）')
+    ),
 ];
 
 async function registerCommands() {
@@ -194,7 +218,7 @@ async function registerCommands() {
     await rest.put(Routes.applicationCommands(process.env.CLIENT_ID), {
       body: commands.map((c) => c.toJSON()),
     });
-    console.log('已註冊斜線指令：/guide /guide-panel /chat-toggle /spoiler-mode');
+    console.log('已註冊斜線指令：/guide /guide-panel /chat-toggle /spoiler-mode /chat-limit');
   } catch (err) {
     console.error('註冊指令失敗：', err.message);
   }
@@ -256,6 +280,14 @@ function taipeiDate() {
   return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Taipei' }).format(new Date());
 }
 
+// 個別伺服器的每日上限存在 Redis 的 wc:caps（伺服器 ID → 句數），沒設定的用 WITCH_CHAT_DAILY_CAP
+const CHAT_CAPS_KEY = 'wc:caps';
+const defaultCap = () => Number(process.env.WITCH_CHAT_DAILY_CAP || 100);
+async function capOf(redis, guildId) {
+  const v = Number(await redis.hGet(CHAT_CAPS_KEY, guildId));
+  return Number.isFinite(v) && v > 0 ? v : defaultCap();
+}
+
 async function handleChatToggle(interaction) {
   const ownerId = process.env.WITCH_CHAT_OWNER_ID;
   if (!ownerId || interaction.user.id !== ownerId) {
@@ -276,10 +308,10 @@ async function handleChatToggle(interaction) {
     if (!ids.length) {
       return interaction.reply({ content: '目前……沒有任何伺服器開放聊天。', flags: EPHEMERAL });
     }
-    const cap = Number(process.env.WITCH_CHAT_DAILY_CAP || 100);
     const date = taipeiDate();
     const lines = [];
     for (const id of ids) {
+      const cap = await capOf(redis, id);
       const n = Number(await redis.get(`wc:n:${date}:${id}`)) || 0;
       lines.push(`・${nameOf(id)}（${id}）今天 ${Math.min(n, cap)}／${cap} 句`);
     }
@@ -297,7 +329,7 @@ async function handleChatToggle(interaction) {
     const added = await redis.sAdd(CHAT_GUILDS_KEY, guildId);
     return interaction.reply({
       content: added
-        ? `……登記好了。「${nameOf(guildId)}」開放魔女聊天了（每天合計 ${process.env.WITCH_CHAT_DAILY_CAP || 100} 句）。`
+        ? `……登記好了。「${nameOf(guildId)}」開放魔女聊天了（每天合計 ${await capOf(redis, guildId)} 句，要改用 /聊天上限）。`
         : `「${nameOf(guildId)}」本來就已經開放了。`,
       flags: EPHEMERAL,
     });
@@ -362,9 +394,78 @@ async function handleSpoilerMode(interaction) {
   });
 }
 
+// --- 聊天上限（個別伺服器每天可以聊幾句，存在 Redis 的 wc:caps，魔女們每則訊息都會讀）------
+
+async function handleChatLimit(interaction) {
+  const ownerId = process.env.WITCH_CHAT_OWNER_ID;
+  if (!ownerId || interaction.user.id !== ownerId) {
+    return interaction.reply({
+      content: '那個……聊天的句數只有管理魔女們的人能決定。我不想為這種事加班。',
+      flags: EPHEMERAL,
+    });
+  }
+  const redis = await chatStore();
+  if (!redis) {
+    return interaction.reply({ content: '……聊天功能的設定（WITCH_CHAT_REDIS_URL）沒有填，我沒辦法記錄。', flags: EPHEMERAL });
+  }
+  const action = interaction.options.getString('動作');
+  const nameOf = (id) => client.guilds.cache.get(id)?.name || '（我不在這個伺服器，看不到名字）';
+  const date = taipeiDate();
+  const usedToday = async (id) => Number(await redis.get(`wc:n:${date}:${id}`)) || 0;
+
+  if (action === 'list') {
+    const ids = await redis.sMembers(CHAT_GUILDS_KEY);
+    const custom = await redis.hGetAll(CHAT_CAPS_KEY);
+    const all = [...new Set([...ids, ...Object.keys(custom)])];
+    if (!all.length) {
+      return interaction.reply({ content: `目前……沒有任何伺服器開放聊天。預設每天 ${defaultCap()} 句。`, flags: EPHEMERAL });
+    }
+    const lines = [];
+    for (const id of all) {
+      const cap = await capOf(redis, id);
+      const tag = custom[id] ? '另外設定' : '預設';
+      const off = ids.includes(id) ? '' : '，聊天沒開';
+      lines.push(`・${nameOf(id)}（${id}）每天 ${cap} 句（${tag}${off}），今天用了 ${Math.min(await usedToday(id), cap)} 句`);
+    }
+    return interaction.reply({
+      content: `各伺服器的聊天上限（預設每天 ${defaultCap()} 句）：\n${lines.join('\n')}`,
+      flags: EPHEMERAL,
+    });
+  }
+
+  const guildId = (interaction.options.getString('伺服器id') || interaction.guildId || '').trim();
+  if (!/^\d{17,20}$/.test(guildId)) {
+    return interaction.reply({ content: '那個……伺服器 ID 應該是一串 17～20 位的數字。', flags: EPHEMERAL });
+  }
+  if (action === 'reset') {
+    const removed = await redis.hDel(CHAT_CAPS_KEY, guildId);
+    return interaction.reply({
+      content: removed
+        ? `……好的，「${nameOf(guildId)}」改回預設，每天 ${defaultCap()} 句。今天已經用了 ${await usedToday(guildId)} 句。`
+        : `「${nameOf(guildId)}」本來就是預設的 ${defaultCap()} 句。`,
+      flags: EPHEMERAL,
+    });
+  }
+  const limit = interaction.options.getInteger('句數');
+  if (!limit) {
+    return interaction.reply({ content: '……要設定幾句？請在「句數」填一個數字。', flags: EPHEMERAL });
+  }
+  await redis.hSet(CHAT_CAPS_KEY, guildId, String(limit));
+  const used = await usedToday(guildId);
+  const open = await redis.sIsMember(CHAT_GUILDS_KEY, guildId);
+  return interaction.reply({
+    content:
+      `……記下來了。「${nameOf(guildId)}」每天最多 ${limit} 句（所有魔女加起來），馬上生效。` +
+      `今天已經用了 ${Math.min(used, limit)} 句${used >= limit ? '，今天的份已經用完了' : `，還剩 ${limit - used} 句`}。` +
+      (open ? '' : '\n不過這個伺服器的聊天還沒開，要用 /聊天開關 打開。'),
+    flags: EPHEMERAL,
+  });
+}
+
 client.on('interactionCreate', async (interaction) => {
   try {
     if (interaction.isChatInputCommand()) {
+      if (interaction.commandName === 'chat-limit') return await handleChatLimit(interaction);
       if (interaction.commandName === 'guide') return await handleGuide(interaction);
       if (interaction.commandName === 'guide-panel') return await handlePanel(interaction);
       if (interaction.commandName === 'chat-toggle') return await handleChatToggle(interaction);
