@@ -5,7 +5,8 @@
 // /guide-panel：管理員在頻道放一個公開的說明面板，大家選了只有自己看得到
 // /chat-toggle（聊天開關）：機器人擁有者專用，決定哪些伺服器開放魔女聊天
 // /spoiler-mode（劇透模式）：機器人擁有者專用，決定哪些伺服器的魔女（和雪莉）知道全部人的魔法
-// /chat-limit（聊天上限）：機器人擁有者專用，設定個別伺服器每天可以跟魔女聊幾句，以及雪莉自己的句數（分開算）
+// /chat-limit（聊天上限）：機器人擁有者專用，設定個別伺服器每天可以跟魔女聊幾句、雪莉自己的句數（分開算），
+//   以及幾小時重置一次（每天的句數平均分到每一段，魔女和雪莉都照這個）
 
 require('dotenv').config();
 // 魔女聊天的共用設定（Gemini 金鑰、擁有者 ID、Redis 位址等）放在另一個檔案，.env 的 WITCH_CHAT_ENV 指向它
@@ -44,7 +45,7 @@ const FOOTERS = [
 ];
 const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
 
-const { createWitchChat } = require('./lib/witchChat');
+const { createWitchChat, periodOf, periodCap } = require('./lib/witchChat');
 
 // 魔女聊天：有填 Gemini 金鑰才要求 GuildMessages＋MessageContent（被 @ 或回覆時讀對話）
 const chatOn = Boolean(process.env.GEMINI_CHAT_API_KEY);
@@ -190,24 +191,34 @@ const commands = [
   new SlashCommandBuilder()
     .setName('chat-limit')
     .setNameLocalizations({ 'zh-TW': '聊天上限', 'zh-CN': '聊天上限' })
-    .setDescription('設定每個伺服器每天可以跟魔女聊幾句（僅限機器人擁有者）')
+    .setDescription('設定每個伺服器每天可以跟魔女聊幾句、幾小時重置一次（僅限機器人擁有者）')
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .setContexts(InteractionContextType.Guild)
     .addStringOption((o) =>
       o
         .setName('動作')
-        .setDescription('設定魔女或雪莉的句數、恢復預設，或查看各伺服器的上限')
+        .setDescription('設定魔女或雪莉的句數、重置間隔、恢復預設，或查看各伺服器的上限')
         .setRequired(true)
         .addChoices(
           { name: '設定', value: 'set' },
           { name: '恢復預設', value: 'reset' },
           { name: '雪莉上限', value: 'sherry-set' },
           { name: '雪莉不限', value: 'sherry-reset' },
+          { name: '重置間隔', value: 'period' },
           { name: '清單', value: 'list' }
         )
     )
     .addIntegerOption((o) =>
       o.setName('句數').setDescription('每天最多幾句（魔女是所有魔女加起來，雪莉另外算）').setMinValue(1).setMaxValue(100000)
+    )
+    .addIntegerOption((o) =>
+      o
+        .setName('小時')
+        .setDescription('「重置間隔」用：每幾小時重置一次，每天的句數會平均分到每一段')
+        .addChoices(
+          ...[1, 2, 3, 4, 6, 8, 12].map((h) => ({ name: `每 ${h} 小時`, value: h })),
+          { name: '每天一次（預設）', value: 24 }
+        )
     )
     .addStringOption((o) =>
       o.setName('伺服器id').setDescription('要設定哪個伺服器（不填就是這個伺服器）')
@@ -278,19 +289,31 @@ async function chatStore() {
   return chatRedis;
 }
 
-function taipeiDate() {
-  return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Taipei' }).format(new Date());
-}
-
 // 個別伺服器的每日上限存在 Redis 的 wc:caps（伺服器 ID → 句數），沒設定的用 WITCH_CHAT_DAILY_CAP
 const CHAT_CAPS_KEY = 'wc:caps';
-// 雪莉自己的每日上限（wc:sherry-caps，伺服器 ID → 句數；計數在 wc:sn:<日期>:<伺服器>，跟魔女分開）。
+// 雪莉自己的每日上限（wc:sherry-caps，伺服器 ID → 句數；計數在 wc:sn:<時段>:<伺服器>，跟魔女分開）。
 // 沒設定的伺服器雪莉不受限制。雪莉那邊每則訊息會讀（快取 30 秒）
 const SHERRY_CAPS_KEY = 'wc:sherry-caps';
 const defaultCap = () => Number(process.env.WITCH_CHAT_DAILY_CAP || 100);
 async function capOf(redis, guildId) {
   const v = Number(await redis.hGet(CHAT_CAPS_KEY, guildId));
   return Number.isFinite(v) && v > 0 ? v : defaultCap();
+}
+// 幾小時重置一次存在 wc:periods（伺服器 ID → 小時），沒設定的用 WITCH_CHAT_RESET_HOURS（預設 24＝每天一次）。
+// 不是 24 時，每天的句數平均分到每一段；魔女和雪莉都照這個。計數的 key 是 wc:n:<時段>:<伺服器>（雪莉 wc:sn:）
+const CHAT_PERIODS_KEY = 'wc:periods';
+const defaultHours = () => periodOf(process.env.WITCH_CHAT_RESET_HOURS || 24).hours;
+async function periodNow(redis, guildId) {
+  const v = Number(await redis.hGet(CHAT_PERIODS_KEY, guildId));
+  return periodOf(v || defaultHours());
+}
+// 「每天 250 句」或「每天 250 句，每 3 小時重置（每段 31 句）」
+function capText(daily, p) {
+  return p.hours >= 24 ? `每天 ${daily} 句` : `每天 ${daily} 句，每 ${p.hours} 小時重置（每段 ${periodCap(daily, p.hours)} 句）`;
+}
+const spanText = (p) => (p.hours >= 24 ? '今天' : `這段（到 ${p.next}）`);
+async function usedNow(redis, prefix, guildId, p) {
+  return Number(await redis.get(`${prefix}:${p.key}:${guildId}`)) || 0;
 }
 
 async function handleChatToggle(interaction) {
@@ -313,12 +336,12 @@ async function handleChatToggle(interaction) {
     if (!ids.length) {
       return interaction.reply({ content: '目前……沒有任何伺服器開放聊天。', flags: EPHEMERAL });
     }
-    const date = taipeiDate();
     const lines = [];
     for (const id of ids) {
-      const cap = await capOf(redis, id);
-      const n = Number(await redis.get(`wc:n:${date}:${id}`)) || 0;
-      lines.push(`・${nameOf(id)}（${id}）今天 ${Math.min(n, cap)}／${cap} 句`);
+      const p = await periodNow(redis, id);
+      const cap = periodCap(await capOf(redis, id), p.hours);
+      const n = await usedNow(redis, 'wc:n', id, p);
+      lines.push(`・${nameOf(id)}（${id}）${spanText(p)} ${Math.min(n, cap)}／${cap} 句`);
     }
     return interaction.reply({
       content: `開放聊天的伺服器，一共 ${ids.length} 個：\n${lines.join('\n')}`,
@@ -334,7 +357,7 @@ async function handleChatToggle(interaction) {
     const added = await redis.sAdd(CHAT_GUILDS_KEY, guildId);
     return interaction.reply({
       content: added
-        ? `……登記好了。「${nameOf(guildId)}」開放魔女聊天了（每天合計 ${await capOf(redis, guildId)} 句，要改用 /聊天上限）。`
+        ? `……登記好了。「${nameOf(guildId)}」開放魔女聊天了（${capText(await capOf(redis, guildId), await periodNow(redis, guildId))}，要改用 /聊天上限）。`
         : `「${nameOf(guildId)}」本來就已經開放了。`,
       flags: EPHEMERAL,
     });
@@ -399,7 +422,7 @@ async function handleSpoilerMode(interaction) {
   });
 }
 
-// --- 聊天上限（個別伺服器每天可以聊幾句，存在 Redis 的 wc:caps，魔女們每則訊息都會讀）------
+// --- 聊天上限（個別伺服器每天可以聊幾句、幾小時重置一次，存在 Redis 的 wc:caps／wc:periods，魔女們每則訊息都會讀）---
 
 async function handleChatLimit(interaction) {
   const ownerId = process.env.WITCH_CHAT_OWNER_ID;
@@ -415,83 +438,95 @@ async function handleChatLimit(interaction) {
   }
   const action = interaction.options.getString('動作');
   const nameOf = (id) => client.guilds.cache.get(id)?.name || '（我不在這個伺服器，看不到名字）';
-  const date = taipeiDate();
-  const usedToday = async (id) => Number(await redis.get(`wc:n:${date}:${id}`)) || 0;
-  const sherryUsedToday = async (id) => Number(await redis.get(`wc:sn:${date}:${id}`)) || 0;
+  const reply = (content) => interaction.reply({ content, flags: EPHEMERAL });
+  // 「今天已經用了 3 句，還剩 47 句」／「這段（到 15:00）已經用了 31 句，這段的份已經用完了」
+  const usage = (used, daily, p) => {
+    const cap = periodCap(daily, p.hours);
+    const span = p.hours >= 24 ? '今天' : '這段';
+    return `${spanText(p)}已經用了 ${Math.min(used, cap)} 句` +
+      (used >= cap ? `，${span}的份已經用完了` : `，還剩 ${cap - used} 句`);
+  };
 
   if (action === 'list') {
     const ids = await redis.sMembers(CHAT_GUILDS_KEY);
     const custom = await redis.hGetAll(CHAT_CAPS_KEY);
     const sherry = await redis.hGetAll(SHERRY_CAPS_KEY);
-    const all = [...new Set([...ids, ...Object.keys(custom), ...Object.keys(sherry)])];
-    if (!all.length) {
-      return interaction.reply({ content: `目前……沒有任何伺服器開放聊天。預設每天 ${defaultCap()} 句。`, flags: EPHEMERAL });
-    }
+    const periods = await redis.hGetAll(CHAT_PERIODS_KEY);
+    const defText = capText(defaultCap(), periodOf(defaultHours()));
+    const all = [...new Set([...ids, ...Object.keys(custom), ...Object.keys(sherry), ...Object.keys(periods)])];
+    if (!all.length) return reply(`目前……沒有任何伺服器開放聊天。預設${defText}。`);
     const lines = [];
     for (const id of all) {
+      const p = await periodNow(redis, id);
       const cap = await capOf(redis, id);
       const tag = custom[id] ? '另外設定' : '預設';
       const off = ids.includes(id) ? '' : '，聊天沒開';
       const sCap = Number(sherry[id]) || 0;
-      const sLine = sCap ? `；雪莉另外每天 ${sCap} 句，今天用了 ${Math.min(await sherryUsedToday(id), sCap)} 句` : '';
-      lines.push(`・${nameOf(id)}（${id}）魔女每天 ${cap} 句（${tag}${off}），今天用了 ${Math.min(await usedToday(id), cap)} 句${sLine}`);
+      const sLine = sCap
+        ? `；雪莉另外${capText(sCap, p)}，${spanText(p)}用了 ${Math.min(await usedNow(redis, 'wc:sn', id, p), periodCap(sCap, p.hours))} 句`
+        : '';
+      lines.push(`・${nameOf(id)}（${id}）魔女${capText(cap, p)}（${tag}${off}），` +
+        `${spanText(p)}用了 ${Math.min(await usedNow(redis, 'wc:n', id, p), periodCap(cap, p.hours))} 句${sLine}`);
     }
-    return interaction.reply({
-      content: `各伺服器的聊天上限（預設每天 ${defaultCap()} 句）：\n${lines.join('\n')}`,
-      flags: EPHEMERAL,
-    });
+    return reply(`各伺服器的聊天上限（預設${defText}）：\n${lines.join('\n')}`);
   }
 
   const guildId = (interaction.options.getString('伺服器id') || interaction.guildId || '').trim();
   if (!/^\d{17,20}$/.test(guildId)) {
-    return interaction.reply({ content: '那個……伺服器 ID 應該是一串 17～20 位的數字。', flags: EPHEMERAL });
+    return reply('那個……伺服器 ID 應該是一串 17～20 位的數字。');
   }
+  const name = nameOf(guildId);
+
+  if (action === 'period') {
+    const hours = interaction.options.getInteger('小時');
+    if (!hours) return reply('……要幾小時重置一次？請在「小時」選一個。');
+    if (hours === defaultHours()) await redis.hDel(CHAT_PERIODS_KEY, guildId);
+    else await redis.hSet(CHAT_PERIODS_KEY, guildId, String(hours));
+    const p = periodOf(hours);
+    const cap = await capOf(redis, guildId);
+    const sCap = Number(await redis.hGet(SHERRY_CAPS_KEY, guildId)) || 0;
+    return reply(
+      `……記下來了。「${name}」` +
+        (p.hours >= 24
+          ? '改回每天重置一次（台灣時間半夜 12 點）'
+          : `改成每 ${p.hours} 小時重置一次（從台灣時間半夜 12 點開始算，下次是 ${p.next}）`) +
+        '，魔女馬上生效，雪莉大約 30 秒內。\n' +
+        `・魔女：${capText(cap, p)}，${usage(await usedNow(redis, 'wc:n', guildId, p), cap, p)}。` +
+        (sCap ? `\n・雪莉：${capText(sCap, p)}，${usage(await usedNow(redis, 'wc:sn', guildId, p), sCap, p)}。` : '') +
+        (p.hours >= 24 ? '' : '\n要改每天的總句數，用「設定」或「雪莉上限」，每段會自動重新分。')
+    );
+  }
+  const p = await periodNow(redis, guildId);
   if (action === 'sherry-reset') {
     const removed = await redis.hDel(SHERRY_CAPS_KEY, guildId);
-    return interaction.reply({
-      content: removed
-        ? `……好的，「${nameOf(guildId)}」的雪莉不再限制句數了。大約 30 秒內生效。`
-        : `「${nameOf(guildId)}」的雪莉本來就沒有限制。`,
-      flags: EPHEMERAL,
-    });
+    return reply(removed
+      ? `……好的，「${name}」的雪莉不再限制句數了。大約 30 秒內生效。`
+      : `「${name}」的雪莉本來就沒有限制。`);
   }
   if (action === 'sherry-set') {
     const limit = interaction.options.getInteger('句數');
-    if (!limit) {
-      return interaction.reply({ content: '……雪莉每天要給幾句？請在「句數」填一個數字。', flags: EPHEMERAL });
-    }
+    if (!limit) return reply('……雪莉每天要給幾句？請在「句數」填一個數字。');
     await redis.hSet(SHERRY_CAPS_KEY, guildId, String(limit));
-    const used = await sherryUsedToday(guildId);
-    return interaction.reply({
-      content:
-        `……記下來了。「${nameOf(guildId)}」的雪莉每天最多 ${limit} 句，跟魔女們分開算，大約 30 秒內生效。` +
-        `今天雪莉已經說了 ${Math.min(used, limit)} 句${used >= limit ? '，今天的份已經用完了' : `，還剩 ${limit - used} 句`}。`,
-      flags: EPHEMERAL,
-    });
+    return reply(
+      `……記下來了。「${name}」的雪莉${capText(limit, p)}，跟魔女們分開算，大約 30 秒內生效。` +
+        `${usage(await usedNow(redis, 'wc:sn', guildId, p), limit, p)}。`
+    );
   }
   if (action === 'reset') {
     const removed = await redis.hDel(CHAT_CAPS_KEY, guildId);
-    return interaction.reply({
-      content: removed
-        ? `……好的，「${nameOf(guildId)}」改回預設，每天 ${defaultCap()} 句。今天已經用了 ${await usedToday(guildId)} 句。`
-        : `「${nameOf(guildId)}」本來就是預設的 ${defaultCap()} 句。`,
-      flags: EPHEMERAL,
-    });
+    return reply(removed
+      ? `……好的，「${name}」改回預設，${capText(defaultCap(), p)}。${usage(await usedNow(redis, 'wc:n', guildId, p), defaultCap(), p)}。`
+      : `「${name}」本來就是預設的${capText(defaultCap(), p)}。`);
   }
   const limit = interaction.options.getInteger('句數');
-  if (!limit) {
-    return interaction.reply({ content: '……要設定幾句？請在「句數」填一個數字。', flags: EPHEMERAL });
-  }
+  if (!limit) return reply('……要設定幾句？請在「句數」填一個數字。');
   await redis.hSet(CHAT_CAPS_KEY, guildId, String(limit));
-  const used = await usedToday(guildId);
   const open = await redis.sIsMember(CHAT_GUILDS_KEY, guildId);
-  return interaction.reply({
-    content:
-      `……記下來了。「${nameOf(guildId)}」每天最多 ${limit} 句（所有魔女加起來），馬上生效。` +
-      `今天已經用了 ${Math.min(used, limit)} 句${used >= limit ? '，今天的份已經用完了' : `，還剩 ${limit - used} 句`}。` +
-      (open ? '' : '\n不過這個伺服器的聊天還沒開，要用 /聊天開關 打開。'),
-    flags: EPHEMERAL,
-  });
+  return reply(
+    `……記下來了。「${name}」${capText(limit, p)}（所有魔女加起來），馬上生效。` +
+      `${usage(await usedNow(redis, 'wc:n', guildId, p), limit, p)}。` +
+      (open ? '' : '\n不過這個伺服器的聊天還沒開，要用 /聊天開關 打開。')
+  );
 }
 
 client.on('interactionCreate', async (interaction) => {
