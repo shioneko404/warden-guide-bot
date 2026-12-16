@@ -4,7 +4,7 @@
 // /guide [角色]：私下查看說明（可用選單切換）
 // /guide-panel：管理員在頻道放一個公開的說明面板，大家選了只有自己看得到
 // /chat-toggle（聊天開關）：機器人擁有者專用，決定哪些伺服器開放魔女聊天
-// /spoiler-mode（劇透模式）：機器人擁有者專用，決定哪些伺服器的魔女（和雪莉）知道全部人的魔法
+// /spoiler-mode（劇透模式）：機器人擁有者專用，決定哪些伺服器或頻道的魔女（和雪莉）知道全部人的魔法
 // /chat-limit（聊天上限）：機器人擁有者專用，設定個別伺服器每天可以跟魔女聊幾句、雪莉自己的句數（分開算），
 //   以及魔女的分段補充（每天的句數分成幾段，一段用完過幾小時補下一段，最後一段用完就等隔天；雪莉不分段）
 
@@ -22,6 +22,7 @@ const {
   ActionRowBuilder,
   StringSelectMenuBuilder,
   MessageFlags,
+  ChannelType,
   ActivityType,
   InteractionContextType,
 } = require('discord.js');
@@ -171,13 +172,13 @@ const commands = [
   new SlashCommandBuilder()
     .setName('spoiler-mode')
     .setNameLocalizations({ 'zh-TW': '劇透模式', 'zh-CN': '剧透模式' })
-    .setDescription('開啟後，魔女們和雪莉會知道全部人的魔法（僅限機器人擁有者）')
+    .setDescription('開啟後，魔女們和雪莉會知道全部人的魔法（整個伺服器或單一頻道，僅限機器人擁有者）')
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .setContexts(InteractionContextType.Guild)
     .addStringOption((o) =>
       o
         .setName('動作')
-        .setDescription('開啟、關閉，或查看目前開啟劇透模式的伺服器')
+        .setDescription('開啟、關閉，或查看目前開啟劇透模式的伺服器和頻道')
         .setRequired(true)
         .addChoices(
           { name: '開啟', value: 'on' },
@@ -185,8 +186,11 @@ const commands = [
           { name: '清單', value: 'list' }
         )
     )
+    .addChannelOption((o) =>
+      o.setName('頻道').setDescription('只開關這個頻道（選分類＝底下的頻道都算；討論串跟著上層頻道）。不選就是整個伺服器')
+    )
     .addStringOption((o) =>
-      o.setName('伺服器id').setDescription('要設定哪個伺服器（不填就是這個伺服器）')
+      o.setName('伺服器id').setDescription('要設定哪個伺服器（不填就是這個伺服器；選了頻道就不用填）')
     ),
   new SlashCommandBuilder()
     .setName('chat-limit')
@@ -367,9 +371,11 @@ async function handleChatToggle(interaction) {
   });
 }
 
-// --- 劇透模式（開啟的伺服器存在 Redis 的 wc:spoiler，魔女聊天和雪莉都會讀）---------
+// --- 劇透模式（開啟的伺服器存在 Redis 的 wc:spoiler、頻道存在 wc:spoiler-ch，魔女聊天和雪莉都會讀）---------
+// 頻道：頻道本身、討論串的上層頻道、頻道所在的分類有開，就算劇透模式
 
 const SPOILER_GUILDS_KEY = 'wc:spoiler';
+const SPOILER_CHANNELS_KEY = 'wc:spoiler-ch';
 
 async function handleSpoilerMode(interaction) {
   const ownerId = process.env.WITCH_CHAT_OWNER_ID;
@@ -388,10 +394,41 @@ async function handleSpoilerMode(interaction) {
 
   if (action === 'list') {
     const ids = await redis.sMembers(SPOILER_GUILDS_KEY);
+    const chIds = await redis.sMembers(SPOILER_CHANNELS_KEY);
+    const chName = (id) => {
+      const ch = client.channels.cache.get(id);
+      if (!ch) return `（我看不到這個頻道）${id}`;
+      return `${ch.type === ChannelType.GuildCategory ? `分類「${ch.name}」` : `<#${id}>`}（${ch.guild?.name || '？'}）`;
+    };
+    const parts = [];
+    if (ids.length) parts.push(`開啟劇透模式的伺服器，一共 ${ids.length} 個：\n${ids.map((id) => `・${nameOf(id)}（${id}）`).join('\n')}`);
+    if (chIds.length) parts.push(`只開了頻道的，一共 ${chIds.length} 個：\n${chIds.map((id) => `・${chName(id)}`).join('\n')}`);
     return interaction.reply({
-      content: ids.length
-        ? `開啟劇透模式的伺服器，一共 ${ids.length} 個：\n${ids.map((id) => `・${nameOf(id)}（${id}）`).join('\n')}\n其他伺服器都是一般模式（只知道公開的五個魔法）。`
-        : '目前……沒有任何伺服器開啟劇透模式。大家都只知道公開的五個魔法。',
+      content: parts.length
+        ? `${parts.join('\n\n')}\n其他地方都是一般模式（只知道公開的五個魔法）。`
+        : '目前……沒有任何伺服器或頻道開啟劇透模式。大家都只知道公開的五個魔法。',
+      flags: EPHEMERAL,
+    });
+  }
+
+  const channel = interaction.options.getChannel('頻道');
+  if (channel) {
+    const where = channel.type === ChannelType.GuildCategory ? `分類「${channel.name}」底下的頻道` : `<#${channel.id}>`;
+    if (action === 'on') {
+      const added = await redis.sAdd(SPOILER_CHANNELS_KEY, channel.id);
+      const whole = await redis.sIsMember(SPOILER_GUILDS_KEY, interaction.guildId);
+      return interaction.reply({
+        content: (added
+          ? `……登記好了。${where}開啟劇透模式，魔女們和雪莉在那裡會知道全部人的魔法（被問到才說），月代雪也只會在劇透模式的地方說話。大約 30 秒內生效。`
+          : `${where}本來就是劇透模式。`) + (whole ? '\n（不過這個伺服器本來就整個開著劇透模式。）' : ''),
+        flags: EPHEMERAL,
+      });
+    }
+    const removed = await redis.sRem(SPOILER_CHANNELS_KEY, channel.id);
+    return interaction.reply({
+      content: removed
+        ? `……好的，${where}關掉劇透模式了。`
+        : `${where}本來就沒有單獨開劇透模式。` + ((await redis.sIsMember(SPOILER_GUILDS_KEY, interaction.guildId)) ? '\n（是整個伺服器開著，要關的話不要選頻道。）' : ''),
       flags: EPHEMERAL,
     });
   }
