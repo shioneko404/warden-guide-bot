@@ -47,6 +47,7 @@ const FOOTERS = [
 const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
 
 const { createWitchChat, parseRefill, quotaStatus, refillText, quotaText } = require('./lib/witchChat');
+const { login } = require('./lib/login');
 
 // 魔女聊天：有填 Gemini 金鑰才要求 GuildMessages＋MessageContent（被 @ 或回覆時讀對話）
 const chatOn = Boolean(process.env.GEMINI_CHAT_API_KEY);
@@ -592,4 +593,4 @@ client.once('clientReady', async () => {
 client.on('error', (err) => console.error('Discord client 錯誤：', err));
 process.on('unhandledRejection', (err) => console.error('未處理的 Promise 錯誤：', err));
 
-client.login(process.env.DISCORD_TOKEN);
+login(client, process.env.DISCORD_TOKEN);
